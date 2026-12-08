@@ -3,41 +3,38 @@
 ![Java 17](https://img.shields.io/badge/java-17-blue)
 ![Spring Boot 3.5.10](https://img.shields.io/badge/spring%20boot-3.5.10-brightgreen)
 ![Build](https://img.shields.io/badge/build-Maven-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-yellow)
 
-REST API for user management built with Java 17 and Spring Boot. The project
-provides user CRUD operations, input validation, BCrypt password hashing and
-balance management backed by an in-memory H2 database.
+REST API for user management built with Java 17 and Spring Boot. It provides
+user registration, JWT authentication, role-based authorization, input
+validation, BCrypt password hashing and a concurrency-safe balance with a
+transaction history.
 
 ## Features
 
-- Create, search, update and delete users
-- BCrypt password hashing (passwords are never returned by the API)
-- User balance with two-decimal precision
-- Bean Validation for request payloads
-- Centralized handling for duplicate emails and missing users
-- Swagger/OpenAPI documentation
-- Controller tests with MockMvc
+- Public registration and login with **JWT** (stateless bearer tokens)
+- Roles: `USER` and `ADMIN` — users can only access their own data
+- BCrypt password hashing and a password policy (8–72 bytes, letters and digits)
+- Case-insensitive, unique emails
+- Balance credit/debit with **row locking** (no lost updates under concurrency)
+  and a paginated **transaction history**
+- **Optimistic locking** (`@Version`) to reject updates based on stale data
+- Consistent errors in **RFC 7807** format (`application/problem+json`)
+- Paginated listing for admins
+- Schema versioned with **Flyway**; H2 for development, MySQL for production
+- Swagger/OpenAPI documentation with bearer authentication
+- Health check via Spring Boot Actuator
+- Unit, integration and concurrency tests, with JaCoCo coverage report
 
 ## Tech stack
 
-- Java 17
-- Spring Boot 3.5.10
-- Spring Web
-- Spring Data JPA
-- Spring Security
-- Spring Validation
-- H2 Database (in-memory)
-- Springdoc OpenAPI
-- Maven Wrapper
-
-## Requirements
-
-- JDK 17 or newer
-- Bash, or use `mvnw.cmd` on Windows
+Java 17 · Spring Boot 3.5 (Web, Security, Data JPA, Validation, Actuator) ·
+JJWT · Flyway · H2 · MySQL 8 · Springdoc OpenAPI · JUnit 5 / Mockito / MockMvc ·
+JaCoCo · Maven Wrapper
 
 ## Running locally
 
-Clone the repository and start the application:
+Requirements: JDK 17 or newer.
 
 ```bash
 git clone https://github.com/islanabeatriz/secure-user-management-api.git
@@ -45,120 +42,185 @@ cd secure-user-management-api
 ./mvnw spring-boot:run
 ```
 
-The API starts at `http://localhost:8080`. The H2 database is in memory, so
-data is reset whenever the application stops.
+The API starts at `http://localhost:8080` using the **`dev` profile** (default):
 
-To run the test suite:
+- in-memory H2 database — data is reset when the application stops;
+- a development JWT secret;
+- an admin account: `admin@userhub.local` / `Admin12345`.
+
+To run the tests and generate the coverage report (`target/site/jacoco/index.html`):
 
 ```bash
-./mvnw test
+./mvnw verify
 ```
+
+### Production profile (MySQL)
+
+```bash
+docker compose up -d          # starts MySQL 8.4 on port 3306
+
+export SPRING_PROFILES_ACTIVE=prod
+export DB_URL=jdbc:mysql://localhost:3306/userhub
+export DB_USERNAME=userhub
+export DB_PASSWORD=userhub
+export JWT_SECRET="$(openssl rand -base64 48)"   # at least 32 bytes
+export ADMIN_EMAIL=admin@example.com              # optional: creates the first admin
+export ADMIN_PASSWORD='ChangeMe123'               # optional
+./mvnw spring-boot:run
+```
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `SPRING_PROFILES_ACTIVE` | – | `dev` (default) or `prod` |
+| `DB_URL`, `DB_USERNAME`, `DB_PASSWORD` | prod | MySQL connection |
+| `JWT_SECRET` | prod | HMAC key, ≥ 32 bytes. The app refuses to start without it |
+| `JWT_EXPIRATION` | – | Token lifetime (ISO-8601 duration), default `PT1H` |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | – | Creates an admin account at startup if it does not exist |
+| `SWAGGER_ENABLED` | – | Enables Swagger in `prod` (disabled by default) |
 
 ## API documentation
 
-With the application running, access:
-
-- Swagger UI: <http://localhost:8080/swagger-ui/index.html>
+- Swagger UI: <http://localhost:8080/swagger-ui.html>
 - OpenAPI JSON: <http://localhost:8080/v3/api-docs>
+
+Use **Authorize** in Swagger UI and paste the `accessToken` returned by `/auth/login`.
 
 ## Endpoints
 
-Base URL: `http://localhost:8080`
+| Method | Endpoint | Access | Description | Success |
+| --- | --- | --- | --- | --- |
+| `POST` | `/users` | public | Register a user | `201 Created` |
+| `POST` | `/auth/login` | public | Obtain a JWT | `200 OK` |
+| `GET` | `/users/me` | authenticated | Current user | `200 OK` |
+| `GET` | `/users?email=&page=&size=&sort=` | admin | List/filter users (paginated) | `200 OK` |
+| `GET` | `/users/{id}` | owner or admin | Get a user | `200 OK` |
+| `PATCH` | `/users/{id}` | owner or admin | Partially update a user | `200 OK` |
+| `DELETE` | `/users/{id}` | owner or admin | Delete a user | `204 No Content` |
+| `POST` | `/users/{id}/balance/credit` | admin | Add funds | `200 OK` |
+| `POST` | `/users/{id}/balance/debit` | owner or admin | Withdraw funds | `200 OK` |
+| `GET` | `/users/{id}/transactions` | owner or admin | Transaction history (paginated) | `200 OK` |
+| `GET` | `/actuator/health` | public | Health check | `200 OK` |
 
-| Method | Endpoint | Description | Success |
-| --- | --- | --- | --- |
-| `GET` | `/users/` | Health check | `200 OK` |
-| `POST` | `/users` | Create a user | `200 OK` |
-| `GET` | `/users/email/{email}` | Find a user by email | `200 OK` |
-| `PUT` | `/users/{id}` | Update user fields | `200 OK` |
-| `PATCH` | `/users/{id}/balance` | Add to the user balance | `200 OK` |
-| `DELETE` | `/users/email/{email}` | Delete a user by email | `204 No Content` |
-
-### Create a user
+### Register and log in
 
 ```bash
-curl -X POST http://localhost:8080/users \
+curl -i -X POST http://localhost:8080/users \
   -H "Content-Type: application/json" \
   -d '{"email":"ana@example.com","password":"Secret123","name":"Ana"}'
-```
 
-Example response:
+curl -X POST http://localhost:8080/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"ana@example.com","password":"Secret123"}'
+```
 
 ```json
-{
-  "id": 1,
-  "email": "ana@example.com",
-  "name": "Ana",
-  "balance": 0
-}
+{ "accessToken": "eyJhbGciOi...", "tokenType": "Bearer", "expiresIn": 3600 }
 ```
 
-### Find a user by email
+Send the token in the following requests:
 
 ```bash
-curl http://localhost:8080/users/email/ana@example.com
+TOKEN=eyJhbGciOi...
+curl http://localhost:8080/users/me -H "Authorization: Bearer $TOKEN"
 ```
 
 ### Update a user
 
-All fields are optional. When `password` is provided, it is hashed with BCrypt
-before being stored.
+Only the fields sent are changed. A new `password` is hashed with BCrypt.
 
 ```bash
-curl -X PUT http://localhost:8080/users/1 \
-  -H "Content-Type: application/json" \
+curl -X PATCH http://localhost:8080/users/2 \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"name":"Ana Silva","password":"NewSecret123"}'
 ```
 
-### Add balance
+### Balance
 
-The amount must be at least `0.01` and contain no more than two decimal places.
+Amounts must be at least `0.01` with at most two decimal places. Credits
+require an admin; debits fail with `422` when the balance is insufficient.
 
 ```bash
-curl -X PATCH http://localhost:8080/users/1/balance \
-  -H "Content-Type: application/json" \
+curl -X POST http://localhost:8080/users/2/balance/credit \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
   -d '{"amount":50.00}'
+
+curl -X POST http://localhost:8080/users/2/balance/debit \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"amount":20.00}'
+
+curl "http://localhost:8080/users/2/transactions?page=0&size=20" \
+  -H "Authorization: Bearer $TOKEN"
 ```
 
-### Delete a user
+Paginated responses have the shape:
 
-```bash
-curl -X DELETE http://localhost:8080/users/email/ana@example.com
+```json
+{ "content": [ ... ], "page": { "size": 20, "number": 0, "totalElements": 2, "totalPages": 1 } }
 ```
 
-## Errors and validation
+The maximum page size is 100.
 
-Common responses include:
+## Errors
+
+All errors use [RFC 7807](https://www.rfc-editor.org/rfc/rfc7807) (`application/problem+json`):
 
 ```json
 {
-  "message": "User not found"
+  "type": "about:blank",
+  "title": "Bad Request",
+  "status": 400,
+  "detail": "Validation failed",
+  "instance": "/users",
+  "errors": { "password": "Password must have 8 to 72 bytes and contain at least one letter and one digit" }
 }
 ```
 
-- `400 Bad Request`: invalid or missing request data
-- `404 Not Found`: user does not exist
-- `409 Conflict`: email is already registered
+| Status | When |
+| --- | --- |
+| `400 Bad Request` | Invalid body, malformed JSON, invalid parameter |
+| `401 Unauthorized` | Missing/invalid/expired token, wrong credentials |
+| `403 Forbidden` | Authenticated, but not allowed (not the owner / not admin) |
+| `404 Not Found` | User does not exist |
+| `409 Conflict` | Email already registered, or the resource was modified concurrently |
+| `422 Unprocessable Entity` | Insufficient balance |
 
-## Security status
+## Security notes
 
-Passwords are hashed with `BCryptPasswordEncoder` and are not included in
-`UserResponseDTO`. At the moment, the `/users/**` routes are publicly
-accessible; authentication and authorization are not implemented yet.
+- Passwords are hashed with BCrypt and never returned.
+- Tokens are signed with HMAC-SHA; the subject is the user id. The user is
+  reloaded on every request, so deleted accounts and role changes take effect
+  immediately.
+- Public registration always creates `USER` accounts; admins are created only
+  through `ADMIN_EMAIL` / `ADMIN_PASSWORD`.
+- Login takes the same time whether or not the email exists, so it does not
+  reveal which emails are registered.
 
 ## Architecture
 
 ```text
-Controller -> Service -> Repository -> H2 Database
-     |           |
-     |           +-> DTOs and Mapper
-     |
-     +-> Validation and Exception Handling
+Controller ──> Service ──> Repository ──> Database (H2 / MySQL, Flyway migrations)
+    │             │
+    │             └─> DTOs, mapper, domain exceptions
+    │
+    └─> Security filter (JWT) · @PreAuthorize · Bean Validation · ProblemDetail handler
 ```
 
-The main package is organized into controllers, business services, entities,
-repositories, DTOs, mappers and infrastructure configuration.
+```text
+src/main/java/com/islanacarvalho/userhub
+├── business/            # UserService, BalanceService, AuthService
+├── controller/          # UserController, BalanceController, AuthController
+└── infrastructure/
+    ├── config/          # OpenAPI, clock, admin bootstrap
+    ├── dto/             # request/response records
+    ├── entities/        # User, BalanceTransaction, enums
+    ├── exception/       # domain exceptions + GlobalExceptionHandler
+    ├── mapper/
+    ├── repository/
+    ├── security/        # JWT, filter, SecurityConfig, authorization rules
+    ├── util/
+    └── validation/      # @StrongPassword
+```
 
 ## License
 
-No license has been defined for this repository yet.
+Distributed under the [MIT License](LICENSE).
